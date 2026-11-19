@@ -510,7 +510,7 @@ class InventoryRepository:
         except Exception as e:
             print(f"[InventoryRepository] ✗ Exception: {e}")
             return {"success": False, "unlocked": 0, "error": str(e)}
-    
+
     # ============================================================
     #  🆕 PENDING SMARTSHELL ОПЕРАЦИИ
     # ============================================================
@@ -634,3 +634,81 @@ class InventoryRepository:
         except Exception as e:
             print(f"[InventoryRepository] ✗ Exception: {e}")
             return {"success": False, "error": str(e)}
+
+    # ============================================================
+    #  🆕 ПРИМЕНЕНИЕ НОРМАЛИЗАЦИИ ЧЕРЕЗ СЕРВЕР
+    # ============================================================
+    def apply_normalization(self, plan: dict, session_info: dict,
+                            point_name: str, administrator: str) -> Dict[str, Any]:
+        """
+        Отправляет план нормализации через существующий /api/normalize.
+        
+        Использует проверенный эндпоинт который правильно формирует items для SmartShell.
+        """
+        print(f"\n[InventoryRepository] 🔥 apply_normalization")
+        print(f"  point: {point_name}, admin: {administrator}")
+        print(f"  operations: {len(plan.get('operations', []))} шт")
+        
+        # Преобразуем plan в формат NormalizeRequest
+        operations = []
+        for op in plan.get("operations", []):
+            operations.append({
+                "product_id": op.get("product_id"),
+                "product_title": op.get("product_title", ""),
+                "delta": op.get("delta"),
+                "reason": op.get("reason", ""),
+                "type": op.get("type"),
+            })
+        
+        payload = {
+            "operations": operations,
+            "session_info": session_info,
+            "giver": session_info.get("giver", ""),
+            "receiver": session_info.get("receiver", ""),
+            "point_name": point_name,
+        }
+        
+        try:
+            response = self._post("/api/normalize", payload)  # ← Используем существующий!
+            if response is None:
+                return {
+                    "success": False,
+                    "applied": 0,
+                    "failed": len(operations),
+                    "point_locked": False,
+                    "error": "No response from server"
+                }
+            
+            if response.status_code == 200:
+                data = response.json()
+                print(f"[InventoryRepository] ✓ Результат: {data}")
+                return {
+                    "success": data.get("success", 0) > 0,
+                    "applied": data.get("success", 0),
+                    "failed": data.get("failed", 0),
+                    "point_locked": data.get("point_locked", False),
+                    "pending_id": data.get("pending_id"),
+                    "lock_id": data.get("lock_id"),
+                    "error": data.get("error"),
+                }
+            else:
+                error_msg = f"HTTP {response.status_code}: {response.text[:200]}"
+                print(f"[InventoryRepository] ✗ Ошибка: {error_msg}")
+                return {
+                    "success": False,
+                    "applied": 0,
+                    "failed": len(operations),
+                    "point_locked": False,
+                    "error": error_msg
+                }
+        except Exception as e:
+            print(f"[InventoryRepository] ✗ Exception: {e}")
+            import traceback
+            traceback.print_exc()
+            return {
+                "success": False,
+                "applied": 0,
+                "failed": len(operations),
+                "point_locked": False,
+                "error": str(e)
+            }

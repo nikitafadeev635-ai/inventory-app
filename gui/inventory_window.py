@@ -1737,7 +1737,8 @@ class InventoryWindow(QMainWindow):
             import traceback
             traceback.print_exc()
 
-        self.close()
+        print("[App] ✓ Смена закрыта — закрываем приложение")
+        QApplication.quit()
 
     def _sync_actuals_from_table(self):
         def sync_item(item):
@@ -2183,101 +2184,3 @@ class InventoryWindow(QMainWindow):
                     conn.close()
                 except:
                     pass
-
-    # ============================================================
-    #  🆕 ПРИМЕНЕНИЕ НОРМАЛИЗАЦИИ ЧЕРЕЗ СЕРВЕРНЫЙ ЭНДПОИНТ
-    # ============================================================
-    
-    def apply_normalization(self, plan: dict, session_info: dict,
-                            point_name: str, administrator: str) -> dict:
-        """
-        Вызывает серверный эндпоинт применения нормализации.
-        
-        Это заменяет прямое обращение к SmartShell API с клиента.
-        Сервер сам применит операции и при ошибке заблокирует точку.
-        
-        Returns:
-            dict: {
-                "success": bool,
-                "total": int,
-                "success_count": int,
-                "failed": int,
-                "errors": list,
-                "locked": bool,  # True если точка заблокирована
-                "pending_id": int,
-                "message": str
-            }
-        """
-        print(f"\n[InventoryRepository] 🚀 apply_normalization")
-        print(f"  point: {point_name}, admin: {administrator}")
-        print(f"  operations: {len(plan.get('operations', []))} шт")
-        
-        payload = {
-            "point_name": point_name,
-            "administrator": administrator,
-            "plan": plan,
-            "session_info": session_info,
-        }
-        
-        try:
-            response = self._post("/api/inventory/apply-normalization", payload)
-            if response is None:
-                return {
-                    "success": False,
-                    "total": len(plan.get("operations", [])),
-                    "success_count": 0,
-                    "failed": len(plan.get("operations", [])),
-                    "errors": ["No response from server"],
-                    "locked": False,
-                    "message": "No response"
-                }
-            
-            if response.status_code == 200:
-                data = response.json()
-                if data.get("success"):
-                    print(f"[InventoryRepository] ✓ Успех: {data.get('success_count')}/{data.get('total')}")
-                else:
-                    print(f"[InventoryRepository] ⚠ Ошибка: {data.get('failed')} операций не применено")
-                    if data.get("locked"):
-                        print(f"[InventoryRepository] 🔒 Точка заблокирована")
-                return data
-            
-            elif response.status_code == 403:
-                error_msg = f"HTTP 403: {response.text[:200]}"
-                print(f"[InventoryRepository] ✗ Ошибка доступа: {error_msg}")
-                return {
-                    "success": False,
-                    "total": len(plan.get("operations", [])),
-                    "success_count": 0,
-                    "failed": len(plan.get("operations", [])),
-                    "errors": [error_msg],
-                    "locked": False,
-                    "message": "Access denied"
-                }
-            
-            else:
-                error_msg = f"HTTP {response.status_code}: {response.text[:200]}"
-                print(f"[InventoryRepository] ✗ Ошибка: {error_msg}")
-                return {
-                    "success": False,
-                    "total": len(plan.get("operations", [])),
-                    "success_count": 0,
-                    "failed": len(plan.get("operations", [])),
-                    "errors": [error_msg],
-                    "locked": False,
-                    "message": error_msg
-                }
-        
-        except Exception as e:
-            print(f"[InventoryRepository] ✗ Exception: {e}")
-            import traceback
-            traceback.print_exc()
-            return {
-                "success": False,
-                "total": len(plan.get("operations", [])),
-                "success_count": 0,
-                "failed": len(plan.get("operations", [])),
-                "errors": [str(e)],
-                "locked": False,
-                "message": str(e)
-            }

@@ -26,71 +26,129 @@ from fastapi.responses import HTMLResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
-
 def get_local_ip() -> str:
     """
-    Определяет локальный IP-адрес, игнорируя прокси/VPN интерфейсы.
+    Определяет локальный IP-адрес для синхронизации с телефоном.
+    
+    БЕЗОПАСНАЯ версия — без сетевых запросов, без UDP сокетов.
+    Не может зависнуть ни при каких условиях.
+    
+    Приоритет:
+    1. 192.168.x.x (кроме 192.168.137.x — RNDIS/Hotspot)
+    2. 10.x.x.x
+    3. 172.16-18.x.x
     """
     import socket
     import ipaddress
     
     try:
+        # ============================================================
+        # ШАГ 1: Получаем hostname и IP через gethostbyname_ex
+        # Это ЛОКАЛЬНАЯ операция, не использует сеть
+        # ============================================================
+        hostname = socket.gethostname()
         all_ips = []
-        for interface in socket.if_nameindex():
-            interface_name = interface[1]
+        
+        try:
+            # gethostbyname_ex возвращает все IP связанные с hostname
+            name, aliases, ips = socket.gethostbyname_ex(hostname)
+            all_ips.extend(ips)
+            print(f"[SyncServer] 🔍 IP из hostname ({hostname}): {ips}")
+        except Exception as e:
+            print(f"[SyncServer] ⚠ gethostbyname_ex failed: {e}")
+        
+        # ============================================================
+        # ШАГ 2: Если не получилось — пробуем getaddrinfo
+        # ============================================================
+        if not all_ips:
             try:
-                addresses = socket.if_nameindex(interface_name)
-                for info in socket.getaddrinfo(socket.gethostname(), None):
+                for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
                     ip = info[4][0]
                     if ip and not ip.startswith('127.'):
                         all_ips.append(ip)
-            except:
-                pass
+            except Exception as e:
+                print(f"[SyncServer] ⚠ getaddrinfo failed: {e}")
+        
+        # Убираем дубликаты
+        all_ips = list(set(all_ips))
+        print(f"[SyncServer] 🔍 Все найденные IP: {all_ips}")
         
         if not all_ips:
-            hostname = socket.gethostname()
-            for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
-                ip = info[4][0]
-                if ip and not ip.startswith('127.'):
-                    all_ips.append(ip)
+            print("[SyncServer] ⚠ Нет IP адресов, возвращаю 127.0.0.1")
+            return "127.0.0.1"
         
-        if not all_ips:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
-            fallback_ip = s.getsockname()[0]
-            s.close()
-            all_ips = [fallback_ip]
-        
+        # ============================================================
+        # ШАГ 3: Фильтрация приватных IP
+        # ============================================================
         private_ips = []
-        for ip in set(all_ips):
+        
+        for ip in all_ips:
             try:
+                # Пропускаем loopback
+                if ip.startswith('127.'):
+                    continue
+                
+                # Проверяем что это приватный IP
                 ip_obj = ipaddress.ip_address(ip)
-                if ip_obj.is_private and not ip_obj.is_loopback:
-                    if ip.startswith('172.'):
+                if not ip_obj.is_private:
+                    continue
+                
+                # 🆕 Исключаем 192.168.137.x (RNDIS/USB модем)
+                if ip.startswith('192.168.137.'):
+                    print(f"[SyncServer] ℹ️ Исключён RNDIS IP: {ip}")
+                    continue
+                
+                # Исключаем 172.19-31.x (некоторые VPN)
+                if ip.startswith('172.'):
+                    try:
                         second_octet = int(ip.split('.')[1])
                         if second_octet >= 19:
                             continue
-                    private_ips.append(ip)
-            except:
+                    except:
+                        pass
+                
+                private_ips.append(ip)
+                
+            except Exception as e:
+                print(f"[SyncServer] ⚠ Ошибка парсинга IP {ip}: {e}")
                 continue
         
+        print(f"[SyncServer] ✅ Приватные IP кандидаты: {private_ips}")
+        
         if not private_ips:
+            print("[SyncServer] ⚠ Нет приватных IP, возвращаю первый найденный")
             return all_ips[0] if all_ips else "127.0.0.1"
         
+        # ============================================================
+        # ШАГ 4: Приоритет по диапазонам
+        # ============================================================
+        # Приоритет 1: 192.168.x.x (основная LAN/Wi-Fi сеть)
         for ip in private_ips:
             if ip.startswith('192.168.'):
+                print(f"[SyncServer] ✓ Выбран: {ip}")
                 return ip
         
+        # Приоритет 2: 10.x.x.x (корпоративная сеть)
         for ip in private_ips:
             if ip.startswith('10.'):
+                print(f"[SyncServer] ✓ Выбран: {ip}")
                 return ip
         
+        # Приоритет 3: 172.16-18.x.x
+        for ip in private_ips:
+            if ip.startswith('172.'):
+                print(f"[SyncServer] ✓ Выбран: {ip}")
+                return ip
+        
+        # Fallback
+        print(f"[SyncServer] ✓ Выбран первый: {private_ips[0]}")
         return private_ips[0]
         
     except Exception as e:
-        print(f"[SyncServer] ⚠ Ошибка определения IP: {e}")
+        print(f"[SyncServer] ⚠ Критическая ошибка: {e}")
+        import traceback
+        traceback.print_exc()
         return "127.0.0.1"
-
 
 class SyncServer:
     def __init__(self, host: str = "0.0.0.0", port: int = 8080):

@@ -1475,7 +1475,7 @@ class UpdateGoogleSheetsRequest(BaseModel):
 # Разрешённые причины
 ALLOWED_REASONS_LESS = {
     "Не знаю", "Товар украден", "Не прошла корректно оплата",
-    "Просрочка", "Съел", "Не хочу разбираться",
+    "Просрочка", "Съел", "Не хочу разбираться", "ПросрокВХлд",
 }
 ALLOWED_REASONS_MORE = {
     "Не знаю откуда плюс - недовнёс бот",
@@ -1696,10 +1696,98 @@ async def get_goods(search: str = "", user: dict = Depends(get_current_user)):
     return {"goods": goods, "count": len(goods)}
 
 # ============================================================
+#  🆕 ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ: Блокировки и Pending операции
+# ============================================================
+
+async def _lock_point_for_sync(point_name: str, reason: str, pending_operation_id: int = None) -> dict:
+    """Блокирует точку до синхронизации со SmartShell."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO point_locks (point_name, reason, pending_operation_id, locked_at)
+                VALUES (%s, %s, %s, NOW())""",
+                (point_name, reason, pending_operation_id)
+            )
+            conn.commit()
+            lock_id = cur.lastrowid
+            logger.info(f"[Lock] 🔒 Точка {point_name} заблокирована (lock_id={lock_id})")
+            return {"success": True, "lock_id": lock_id}
+    except Exception as e:
+        logger.error(f"[Lock] ✗ Ошибка блокировки: {e}")
+        return {"success": False, "error": str(e)}
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except:
+                pass
+
+
+async def _save_pending_operation(plan: dict, session_info: dict, error_details: str,
+                                   point_name: str, administrator: str) -> dict:
+    """Сохраняет pending операцию для retry worker."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO pending_smartshell_operations
+                (point_name, administrator, plan_json, session_info_json, 
+                 error_details, status, retry_count, created_at)
+                VALUES (%s, %s, %s, %s, %s, 'pending', 0, NOW())""",
+                (point_name, administrator, 
+                 json.dumps(plan, ensure_ascii=False),
+                 json.dumps(session_info, ensure_ascii=False),
+                 error_details)
+            )
+            conn.commit()
+            pending_id = cur.lastrowid
+            logger.info(f"[Pending] 💾 Операция сохранена (id={pending_id})")
+            return {"success": True, "id": pending_id}
+    except Exception as e:
+        logger.error(f"[Pending] ✗ Ошибка сохранения: {e}")
+        return {"success": False, "error": str(e)}
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except:
+                pass
+
+
+async def _update_lock_pending_id(lock_id: int, pending_id: int):
+    """Обновляет pending_operation_id в point_locks."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE point_locks SET pending_operation_id = %s WHERE id = %s",
+                (pending_id, lock_id)
+            )
+            conn.commit()
+    except Exception as e:
+        logger.error(f"[Lock] ✗ Ошибка обновления lock: {e}")
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except:
+                pass
+
+# ============================================================
 #  НОРМАЛИЗАЦИЯ
 # ============================================================
+
 @app.post("/api/normalize")
 async def normalize(req: NormalizeRequest, request: Request, background_tasks: BackgroundTasks, user: dict = Depends(get_current_user)):
+    """
+    Пакетная нормализация товаров.
+    
+    🆕 Добавлена опциональная блокировка точки при ошибках SmartShell.
+    """
     if not req.operations:
         raise HTTPException(400, "Нет операций")
 
@@ -1728,6 +1816,7 @@ async def normalize(req: NormalizeRequest, request: Request, background_tasks: B
     result = {"success": 0, "failed": 0, "errors": [], "operations": [],
               "chunks_info": {"disposal": None, "add": None}}
 
+    # ✅ ФОРМИРОВАНИЕ items (СТРОГО как в старой версии — только id + quantity)
     if disposals:
         items = [{"id": op.product_id, "quantity": abs(op.delta)} for op in disposals]
         disposal_result = await change_quantity_ss(user["warehouse_id"], items, "DISPOSAL")
@@ -1764,7 +1853,63 @@ async def normalize(req: NormalizeRequest, request: Request, background_tasks: B
                 "success": op.product_id not in failed_ids,
             })
 
-    # 🆕 Отправляем лог в контрольный топик через BackgroundTasks (гарантированно)
+    # 🆕 БЛОКИРОВКА ТОЧКИ ПРИ ОШИБКАХ
+    if result["failed"] > 0:
+        try:
+            # 1. Блокируем точку
+            lock_result = await _lock_point_for_sync(
+                point_name=req.point_name,
+                reason=f"SmartShell не применил {result['failed']} операций"
+            )
+            
+            # 2. Создаём pending операцию (только для неуспешных)
+            failed_operations = [op for op in result["operations"] if not op["success"]]
+            pending_plan = {
+                "operations": [
+                    {
+                        "product_id": op["product_id"],
+                        "product_title": op["product_title"],
+                        "delta": op["quantity"] if op["type"] == "ADD" else -op["quantity"],
+                        "type": op["type"],
+                    }
+                    for op in failed_operations
+                ]
+            }
+            
+            pending_result = await _save_pending_operation(
+                plan=pending_plan,
+                session_info=req.session_info,
+                error_details=json.dumps(result["errors"], ensure_ascii=False),
+                point_name=req.point_name,
+                administrator=user["faname"]
+            )
+            
+            # 3. Обновляем lock с pending_operation_id
+            if lock_result.get("success") and pending_result.get("id"):
+                await _update_lock_pending_id(
+                    lock_id=lock_result["lock_id"],
+                    pending_id=pending_result["id"]
+                )
+            
+            # 4. Добавляем информацию в response
+            result["point_locked"] = True
+            result["pending_id"] = pending_result.get("id")
+            result["lock_id"] = lock_result.get("lock_id")
+            result["message"] = f"Точка заблокирована. Pending ID: {pending_result.get('id')}"
+            
+            logger.warning(
+                f"[Normalize] 🔒 Точка {req.point_name} заблокирована "
+                f"(failed={result['failed']}, pending_id={pending_result.get('id')})"
+            )
+            
+        except Exception as e:
+            logger.error(f"[Normalize] ✗ Ошибка блокировки: {e}")
+            result["point_locked"] = False
+            result["lock_error"] = str(e)
+    else:
+        result["point_locked"] = False
+
+    # 🆕 Отправляем лог в контрольный топик
     try:
         client_ip = request.client.host if request.client else "unknown"
         forwarded_for = request.headers.get("X-Forwarded-For")
@@ -1790,7 +1935,6 @@ async def normalize(req: NormalizeRequest, request: Request, background_tasks: B
         logger.error(f"[Telegram] ✗ Failed to schedule control log: {e}")
 
     return result
-
 
 @app.post("/api/normalize/single")
 async def normalize_single(req: NormalizeSingleRequest, request: Request, background_tasks: BackgroundTasks, user: dict = Depends(get_current_user)):
@@ -2228,164 +2372,7 @@ class ApplyNormalizationRequest(BaseModel):
     session_info: dict
 
 
-@app.post("/api/inventory/apply-normalization")
-async def apply_normalization_endpoint(
-    req: ApplyNormalizationRequest,
-    request: Request,
-    user: dict = Depends(get_current_user)
-):
-    """
-    Применяет план нормализации в SmartShell с защитой от частичного применения.
-    
-    Если применение провалилось:
-    1. Сохраняет операцию в pending
-    2. Блокирует точку до синхронизации
-    3. Отправляет критический алерт в Telegram
-    """
-    # Проверка JWT
-    jwt_faname = user.get("faname")
-    if jwt_faname != req.administrator:
-        logger.warning(f"[Security] FANAME MISMATCH в NORMALIZATION: {jwt_faname} vs {req.administrator}")
-        raise HTTPException(403, "Administrator mismatch")
-    
-    jwt_point = user.get("point_name")
-    if jwt_point != req.point_name:
-        logger.warning(f"[Security] POINT MISMATCH в NORMALIZATION: {jwt_point} vs {req.point_name}")
-        raise HTTPException(403, "Point name mismatch")
-    
-    logger.info(f"[Normalization] 🚀 Применение плана: {req.point_name}, {req.administrator}")
-    
-    try:
-        warehouse_id = WAREHOUSE_IDS.get(req.point_name)
-        if not warehouse_id:
-            raise HTTPException(400, f"Unknown point: {req.point_name}")
-        
-        operations = req.plan.get("operations", [])
-        disposals = [op for op in operations if op.get("type") == "DISPOSAL"]
-        additions = [op for op in operations if op.get("type") == "ADD"]
-        
-        def _format_items(ops):
-            items = []
-            for op in ops:
-                items.append({
-                    "id": op.get("product_id"),
-                    "quantity": op.get("quantity", 1),
-                    "title": op.get("product_title", ""),
-                })
-            return items
-        
-        total_success = 0
-        total_failed = 0
-        all_errors = []
-        
-        # Применяем DISPOSAL
-        if disposals:
-            disposal_items = _format_items(disposals)
-            ss_result = await change_quantity_ss(warehouse_id, disposal_items, "DISPOSAL")
-            total_success += ss_result.get("successful_items", 0)
-            total_failed += ss_result.get("failed_items", 0)
-            all_errors.extend(ss_result.get("errors", []))
-        
-        # Применяем ADD
-        if additions:
-            addition_items = _format_items(additions)
-            ss_result = await change_quantity_ss(warehouse_id, addition_items, "ADD")
-            total_success += ss_result.get("successful_items", 0)
-            total_failed += ss_result.get("failed_items", 0)
-            all_errors.extend(ss_result.get("errors", []))
-        
-        # Проверяем результат
-        if total_failed > 0:
-            # 🚨 ОШИБКА — СОХРАНЯЕМ И БЛОКИРУЕМ
-            errors_text = json.dumps(all_errors[:5], ensure_ascii=False)
-            
-            pending_result = _save_pending_operation_on_server(
-                plan=req.plan,
-                session_info=req.session_info,
-                error_details=errors_text,
-                point_name=req.point_name,
-                administrator=req.administrator,
-            )
-            
-            pending_id = pending_result.get("id") if pending_result.get("success") else None
-            
-            lock_reason = (
-                f"SmartShell не применил {total_failed} операций из {len(operations)}. "
-                f"Ожидание синхронизации (pending_id={pending_id})."
-            )
-            
-            _lock_point_on_server(
-                point_name=req.point_name,
-                reason=lock_reason,
-                pending_operation_id=pending_id
-            )
-            
-            asyncio.create_task(send_telegram_alert(
-                f"🚨 <b>SMARTSHELL НЕ ПРИМЕНИЛ ОПЕРАЦИИ!</b>\n"
-                f"👤 Админ: {req.administrator}\n"
-                f"🏪 Точка: {req.point_name}\n"
-                f"📦 Операций: {len(operations)}, Ошибок: {total_failed}\n"
-                f"🔒 Точка заблокирована до синхронизации"
-            ))
-            
-            return {
-                "success": False,
-                "total": len(operations),
-                "success_count": total_success,
-                "failed": total_failed,
-                "errors": all_errors[:5],
-                "locked": True,
-                "pending_id": pending_id,
-                "message": "Точка заблокирована до синхронизации"
-            }
-        
-        # ✅ УСПЕХ
-        logger.info(f"[Normalization] ✅ Все операции применены: {total_success}/{len(operations)}")
-        
-        return {
-            "success": True,
-            "total": len(operations),
-            "success_count": total_success,
-            "failed": 0,
-            "locked": False,
-            "message": "Все операции применены успешно"
-        }
-    
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"[Normalization] ✗ Критическая ошибка: {e}")
-        import traceback
-        traceback.print_exc()
-        
-        errors_text = str(e)
-        
-        pending_result = _save_pending_operation_on_server(
-            plan=req.plan,
-            session_info=req.session_info,
-            error_details=errors_text,
-            point_name=req.point_name,
-            administrator=req.administrator,
-        )
-        
-        pending_id = pending_result.get("id") if pending_result.get("success") else None
-        
-        _lock_point_on_server(
-            point_name=req.point_name,
-            reason=f"Ошибка применения: {errors_text} (pending_id={pending_id})",
-            pending_operation_id=pending_id
-        )
-        
-        return {
-            "success": False,
-            "total": len(req.plan.get("operations", [])),
-            "success_count": 0,
-            "failed": len(req.plan.get("operations", [])),
-            "errors": [errors_text],
-            "locked": True,
-            "pending_id": pending_id,
-            "message": "Критическая ошибка применения"
-        }
+
 # ============================================================
 #  TELEGRAM PDF
 # ============================================================
