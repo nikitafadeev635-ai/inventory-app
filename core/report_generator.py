@@ -3,7 +3,8 @@
 Поддержка кириллицы через системный шрифт Arial.
 Включает блок верификации, финансовой ответственности и помилований.
 
-v2.1 — Финансовая разбивка + все ссылки из trouble_operations
+v2.2 — Финансовая разбивка + все ссылки из trouble_operations
+     + секция "Назначенное сотрудникам" (employee_liabilities)
 """
 import os
 import re
@@ -639,28 +640,47 @@ def generate_normalization_report(discrepancies: list, result: dict,
             ))
 
     # ============================================================
-    #  💰 ФИНАНСОВАЯ РАЗБИВКА (v2.2 — синхронизация с trouble_dialog)
+    #  💰 ФИНАНСОВАЯ РАЗБИВКА (v2.2 — с назначениями сотрудникам)
     # ============================================================
     if trouble_result:
         # === ЕДИНЫЙ ИСТОЧНИК: trouble_operations ===
         all_refs_combined = []
+        employee_liabilities = []  # 🆕 Назначения сотрудникам
         
         trouble_ops = trouble_result.get("trouble_operations", []) or []
         for op in trouble_ops:
-            ref = (op.get("reference") or "").strip()
-            if ref:
-                qty = op.get("quantity", 0)
-                cost = op.get("cost", 0) or 0
-                title = op.get("product_title") or "Товар"
-                all_refs_combined.append({
-                    "product_title": title,
-                    "group_name": op.get("group_name") or title,
+            mode = op.get("mode", "excuse")
+            
+            if mode == "employee" and op.get("assigned_employee"):
+                # 🆕 Режим назначения сотруднику
+                employee_liabilities.append({
+                    "product_title": op.get("product_title") or "Товар",
+                    "group_name": op.get("group_name") or op.get("product_title") or "Товар",
                     "product_id": op.get("product_id"),
-                    "reference": ref,
-                    "quantity": qty,
-                    "value": cost * qty,
-                    "reason": op.get("reason") or "",
+                    "quantity": op.get("quantity", 0),
+                    "value": (op.get("cost", 0) or 0) * op.get("quantity", 0),
+                    "employee": op.get("assigned_employee", ""),
                 })
+            else:
+                # Режим уважительной причины со ссылкой
+                ref = (op.get("reference") or "").strip()
+                if ref:
+                    qty = op.get("quantity", 0)
+                    cost = op.get("cost", 0) or 0
+                    title = op.get("product_title") or "Товар"
+                    all_refs_combined.append({
+                        "product_title": title,
+                        "group_name": op.get("group_name") or title,
+                        "product_id": op.get("product_id"),
+                        "reference": ref,
+                        "quantity": qty,
+                        "value": cost * qty,
+                        "reason": op.get("reason") or "",
+                    })
+        
+        # === 🆕 Данные по назначениям сотрудникам ===
+        employee_value = sum(l.get("value", 0) for l in employee_liabilities)
+        employee_qty = sum(l.get("quantity", 0) for l in employee_liabilities)
         
         # === Берём готовые значения из trouble_result ===
         total_minus = trouble_result.get('totalMinus', 0.0) or 0.0
@@ -688,22 +708,37 @@ def generate_normalization_report(discrepancies: list, result: dict,
                           fontSize=13)
         ))
         elements.append(Paragraph(
-            "Общий минус делится на: спорные (уважительная причина + ссылка) "
-            "и к немедленному возмещению.",
+            "Общий минус делится на: спорные (уважительная причина + ссылка), "
+            "назначения сотрудникам и к немедленному возмещению.",
             normal_style
         ))
         elements.append(Spacer(1, 8))
 
-        # === Главная таблица разбивки ===
+        # === 🆕 Главная таблица разбивки (с назначениями) ===
         summary_table = [
             ["Показатель", "Сумма", "Примечание"],
             ["💰 Общий минус", f"{total_minus:.2f} ₽", "Все недостачи (DISPOSAL)"],
             ["🔍 Спорные", f"{disputed:.2f} ₽", f"{check_qty_actual} шт (уважительная + ссылка)"],
-            ["💳 К возмещению", f"{to_pay:.2f} ₽", "Общий минус - Спорные"],
         ]
+        
+        # 🆕 Добавляем строку назначений если есть
+        if employee_liabilities:
+            summary_table.append([
+                "👤 Назначено сотрудникам",
+                f"{employee_value:.2f} ₽",
+                f"{employee_qty} шт (на конкретных сотрудников)"
+            ])
+        
+        summary_table.append([
+            "💳 К возмещению",
+            f"{to_pay:.2f} ₽",
+            "Общий минус - Спорные - Назначения"
+        ])
 
         st = Table(summary_table, colWidths=[200, 120, 160])
-        st.setStyle(TableStyle([
+        
+        # Базовые стили
+        st_style_commands = [
             ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#F59E0B')),
             ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
             ('FONTNAME', (0, 0), (-1, 0), _FONT_BOLD),
@@ -720,16 +755,29 @@ def generate_normalization_report(discrepancies: list, result: dict,
             ('TEXTCOLOR', (0, 1), (-1, 1), colors.HexColor('#374151')),
             ('BACKGROUND', (0, 2), (-1, 2), colors.HexColor('#FEF3C7')),
             ('TEXTCOLOR', (0, 2), (-1, 2), colors.HexColor('#92400E')),
-            ('BACKGROUND', (0, 3), (-1, 3), colors.HexColor('#FEE2E2')),
-            ('TEXTCOLOR', (0, 3), (-1, 3), colors.HexColor('#991B1B')),
+            ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor('#FEE2E2')),
+            ('TEXTCOLOR', (0, -1), (-1, -1), colors.HexColor('#991B1B')),
             ('TOPPADDING', (0, 0), (-1, -1), 6),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
             ('LEFTPADDING', (0, 0), (-1, -1), 8),
             ('RIGHTPADDING', (0, 0), (-1, -1), 8),
-        ]))
+        ]
+        
+        # 🆕 Если есть назначения — подсвечиваем их строку фиолетовым
+        if employee_liabilities:
+            # Строка назначений будет предпоследней (индекс -2 от конца таблицы)
+            employee_row_idx = len(summary_table) - 2
+            st_style_commands.extend([
+                ('BACKGROUND', (0, employee_row_idx), (-1, employee_row_idx), 
+                 colors.HexColor('#F5F3FF')),
+                ('TEXTCOLOR', (0, employee_row_idx), (-1, employee_row_idx), 
+                 colors.HexColor('#581C87')),
+            ])
+        
+        st.setStyle(TableStyle(st_style_commands))
         elements.append(st)
 
-        # === Таблица товаров на ручной проверке ===
+        # === Таблица товаров на ручной проверке (уважительные причины) ===
         if all_refs_combined:
             elements.append(Spacer(1, 12))
             elements.append(Paragraph(
@@ -782,8 +830,69 @@ def generate_normalization_report(discrepancies: list, result: dict,
             ]))
             elements.append(rt)
 
-        # === Итоговая сумма к возмещению ===
+        # === 🆕 Таблица назначений сотрудникам ===
+        if employee_liabilities:
+            elements.append(Spacer(1, 12))
+            elements.append(Paragraph(
+                f"👤 Назначенное сотрудникам ({len(employee_liabilities)} позиций):",
+                ParagraphStyle('EmployeeHeader', parent=header_style,
+                              textColor=colors.HexColor('#8B5CF6'))
+            ))
+
+            emp_table = [["Товар", "Кол-во", "Сумма", "Сотрудник"]]
+
+            for liab in employee_liabilities:
+                emp_table.append([
+                    (liab.get('group_name') or liab.get('product_title') or '—')[:30],
+                    f"{liab.get('quantity', 0)} шт",
+                    f"{liab.get('value', 0):.2f} ₽",
+                    (liab.get('employee') or '—')[:25],
+                ])
+
+            emp_table.append([
+                "ИТОГО",
+                f"{employee_qty} шт",
+                f"{employee_value:.2f} ₽",
+                f"{len(employee_liabilities)} назначений",
+            ])
+
+            et = Table(emp_table, colWidths=[150, 60, 80, 180])
+            et.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#8B5CF6')),
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+                ('FONTNAME', (0, 0), (-1, 0), _FONT_BOLD),
+                ('FONTNAME', (0, 1), (-1, -2), _FONT_NAME),
+                ('FONTNAME', (0, -1), (-1, -1), _FONT_BOLD),
+                ('FONTSIZE', (0, 0), (-1, -1), 9),
+                ('ALIGN', (1, 0), (2, -1), 'CENTER'),
+                ('ALIGN', (3, 0), (3, -1), 'LEFT'),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#334155')),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -2),
+                 [colors.white, colors.HexColor('#F5F3FF')]),
+                ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor('#E9D5FF')),
+                ('TEXTCOLOR', (0, -1), (-1, -1), colors.HexColor('#581C87')),
+                ('TOPPADDING', (0, 0), (-1, -1), 4),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+                ('LEFTPADDING', (0, 0), (-1, -1), 6),
+                ('RIGHTPADDING', (0, 0), (-1, -1), 6),
+            ]))
+            elements.append(et)
+
+        # === 🆕 Итоговые суммы ===
         elements.append(Spacer(1, 10))
+        
+        # Если есть назначения сотрудникам — показываем их отдельной строкой
+        if employee_liabilities:
+            elements.append(Paragraph(
+                f"👤 <b>ИТОГО НАЗНАЧЕНО СОТРУДНИКАМ: "
+                f"{employee_value:.2f} ₽ ({employee_qty} шт)</b>",
+                ParagraphStyle('EmployeeTotal', parent=normal_style,
+                              textColor=colors.HexColor('#8B5CF6'),
+                              fontName=_FONT_BOLD, fontSize=12)
+            ))
+            elements.append(Spacer(1, 6))
+        
         elements.append(Paragraph(
             f"💳 <b>ИТОГО К ВОЗМЕЩЕНИЮ АДМИНИСТРАТОРОМ: "
             f"{to_pay:.2f} ₽</b>",
@@ -792,10 +901,12 @@ def generate_normalization_report(discrepancies: list, result: dict,
                           fontName=_FONT_BOLD, fontSize=13)
         ))
         
-        # Лог для отладки
+        # 🆕 Лог для отладки
         print(f"[Report] 💰 Финансовая разбивка PDF:")
         print(f"    Общий минус:     {total_minus:.2f}₽")
         print(f"    Спорные:         {disputed:.2f}₽ ({check_qty_actual} шт)")
+        if employee_liabilities:
+            print(f"    Назначено:       {employee_value:.2f}₽ ({employee_qty} шт)")
         print(f"    К возмещению:    {to_pay:.2f}₽")
 
     # ============================================================

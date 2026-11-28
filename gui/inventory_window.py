@@ -1044,25 +1044,39 @@ class InventoryWindow(QMainWindow):
         
         # === 3. ЕДИНЫЙ ИСТОЧНИК: trouble_operations ===
         all_ref = []
+        employee_assignments = []  # 🆕 Назначения сотрудникам
         if trouble_result:
             trouble_ops = trouble_result.get("trouble_operations", []) or []
             for op in trouble_ops:
-                ref = (op.get("reference") or "").strip()
-                if ref:
-                    qty = op.get("quantity", 0)
-                    cost = op.get("cost", 0) or 0
-                    title = op.get("product_title") or "Товар"
-                    all_ref.append({
-                        "product_title": title,
+                mode = op.get("mode", "excuse")
+                
+                if mode == "employee" and op.get("assigned_employee"):
+                    # 🎯 Назначение сотруднику
+                    employee_assignments.append({
+                        "product_title": op.get("product_title") or "Товар",
                         "product_id": op.get("product_id"),
-                        "reference": ref,
-                        "quantity": qty,
-                        "value": cost * qty,
-                        "reason": op.get("reason", ""),
-                        "operation_type": op.get("operation_type", "DISPOSAL"),
-                        "is_excusable": op.get("is_excusable", False),
+                        "quantity": op.get("quantity", 0),
+                        "value": (op.get("cost", 0) or 0) * op.get("quantity", 0),
+                        "employee": op.get("assigned_employee"),
                     })
-        
+                else:
+                    # 🎯 Уважительная причина со ссылкой
+                    ref = (op.get("reference") or "").strip()
+                    if ref:
+                        qty = op.get("quantity", 0)
+                        cost = op.get("cost", 0) or 0
+                        title = op.get("product_title") or "Товар"
+                        all_ref.append({
+                            "product_title": title,
+                            "product_id": op.get("product_id"),
+                            "reference": ref,
+                            "quantity": qty,
+                            "value": cost * qty,
+                            "reason": op.get("reason", ""),
+                            "operation_type": op.get("operation_type", "DISPOSAL"),
+                            "is_excusable": op.get("is_excusable", False),
+                        })
+                
         items_on_check = len(all_ref)
         unique_refs = list(set(r.get("reference") for r in all_ref if r.get("reference")))
         links_count = len(unique_refs)
@@ -1091,7 +1105,7 @@ class InventoryWindow(QMainWindow):
             }
             general_result = repo.save_general(general_data)
             
-            if general_result.get("success") and all_ref:
+            if general_result.get("success") and (all_ref or employee_assignments):
                 general_id = general_result["id"]
                 detailed_items = [
                     {
@@ -1105,6 +1119,17 @@ class InventoryWindow(QMainWindow):
                     }
                     for r in all_ref
                 ]
+                # 🆕 Добавляем назначения сотрудникам в detailed (для отчётности)
+                for ea in employee_assignments:
+                    detailed_items.append({
+                        "administrator": administrator,
+                        "product_title": ea.get("product_title") or "—",
+                        "product_id": ea.get("product_id"),
+                        "reference": f"Назначено: {ea.get('employee', '—')}",
+                        "quantity": ea.get("quantity", 0),
+                        "value": ea.get("value", 0),
+                        "reason": "Назначено сотруднику",
+                    })
                 repo.save_detailed(general_id, detailed_items)
         except Exception as e:
             print(f"[RefState] ✗ Ошибка БД: {e}")
@@ -1119,7 +1144,7 @@ class InventoryWindow(QMainWindow):
             "",
             "Ссылки:",
         ]
-        
+
         if all_ref:
             for ref in all_ref:
                 title = ref.get("product_title") or "Товар"
@@ -1128,6 +1153,16 @@ class InventoryWindow(QMainWindow):
                 lines.append(f"• {title} ({qty} шт): {link}")
         else:
             lines.append("—")
+
+        # 🆕 Назначенное сотрудникам
+        if employee_assignments:
+            lines.append("")
+            lines.append("Назначенное сотрудникам:")
+            for ea in employee_assignments:
+                title = ea.get("product_title") or "Товар"
+                qty = ea.get("quantity", 0)
+                emp = ea.get("employee") or "—"
+                lines.append(f"• {title} ({qty} шт): {emp}")
         
         message = "\n".join(lines)
         

@@ -2,15 +2,14 @@
 Диалог Trouble — указание причин расхождений по ГРУППАМ товаров.
 Показывает группы с чистой недостачей (с учётом пересортицы).
 
-v3.0 — Двухрежимная обработка:
-  • Режим 1 (галочка ✓): Уважительная причина + ссылка → "Спорный"
-  • Режим 2 (галочка ✗): Назначить сотруднику → "Минуса" на него лично
+v3.1 — Инверсия логики:
+  • Галочка снята (по умолчанию): Уважительная причина + ссылка → "Спорный"
+  • Галочка ВКЛ: Назначить сотруднику → "Минуса" на него лично
 """
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                              QPushButton, QScrollArea, QWidget,
                              QComboBox, QLineEdit, QSpinBox,
-                             QMessageBox, QFrame, QCheckBox,
-                             QStackedLayout)
+                             QMessageBox, QFrame, QCheckBox)
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont
 
@@ -28,16 +27,16 @@ REQUIRED_LINK_REASONS = {
 
 
 class TroubleBlock:
-    """Один блок разбиения (количество + причина + ссылка)."""
+    """Один блок разбиения (количество + причина + ссылка или назначение сотруднику)."""
     def __init__(self, quantity: int = 1, reason: str = "", reference: str = ""):
         self.quantity = quantity
         self.reason = reason
         self.reference = reference
-        # 🆕 Режим работы:
-        # True  = Режим 1 (уважительная причина + ссылка → "Спорный")
-        # False = Режим 2 (назначить сотруднику → "Минуса" на него лично)
-        self.is_excuse_mode = True
-        self.assigned_employee = ""  # ФИО сотрудника (для режима 2)
+        # 🆕 v3.1 — Режим работы (ИНВЕРТИРОВАН):
+        # False (галочка снята, по умолчанию) = режим причины (уваж. причина + ссылка → "Спорный")
+        # True  (галочка ВКЛ) = режим назначения сотруднику (минус запишется на него)
+        self.is_employee_mode = False
+        self.assigned_employee = ""  # ФИО сотрудника (для режима назначения)
 
 
 class TroubleGroup:
@@ -78,14 +77,14 @@ class TroubleBlockWidget(QWidget):
         top_row = QHBoxLayout()
         top_row.setSpacing(12)
 
-        # 🆕 Галочка режима
-        self.mode_check = QCheckBox("Уважительная причина")
-        self.mode_check.setChecked(self.block.is_excuse_mode)
+        # 🆕 Галочка режима (v3.1 — "Назначить сотруднику")
+        self.mode_check = QCheckBox("Назначить сотруднику")
+        self.mode_check.setChecked(self.block.is_employee_mode)
         self.mode_check.setFont(QFont("Inter", 11, QFont.Weight.Medium))
         self.mode_check.setStyleSheet(f"color: {p.text_primary};")
         self.mode_check.setToolTip(
-            "✓ ВКЛ — причина со ссылкой → идёт в 'Спорный'\n"
-            "✗ ВЫКЛ — назначить на сотрудника → минус запишется ему"
+            "✗ ВЫКЛ (по умолчанию) — уважительная причина + ссылка → идёт в 'Спорный'\n"
+            "✓ ВКЛ — назначить конкретному сотруднику → минус запишется ему"
         )
         self.mode_check.stateChanged.connect(self._on_mode_changed)
         top_row.addWidget(self.mode_check)
@@ -133,14 +132,14 @@ class TroubleBlockWidget(QWidget):
         main_layout.addLayout(top_row)
 
         # ============================================================
-        #  НИЖНЯЯ СТРОКА: Контейнер режимов (stacked)
+        #  НИЖНЯЯ СТРОКА: Контейнер режимов
         # ============================================================
+        # --- Режим причины (по умолчанию, когда галочка снята) ---
         self.excuse_widget = QWidget()
         excuse_layout = QHBoxLayout(self.excuse_widget)
         excuse_layout.setContentsMargins(0, 0, 0, 0)
         excuse_layout.setSpacing(8)
 
-        # --- Режим 1: Причина + Ссылка ---
         reason_label = QLabel("Причина:")
         reason_label.setFont(QFont("Inter", 11))
         reason_label.setStyleSheet(f"color: {p.text_secondary};")
@@ -192,7 +191,7 @@ class TroubleBlockWidget(QWidget):
         self.ref_edit.textChanged.connect(self._on_field_changed)
         excuse_layout.addWidget(self.ref_edit, 1)
 
-        # --- Режим 2: Сотрудник ---
+        # --- Режим назначения сотруднику (когда галочка ВКЛ) ---
         self.employee_widget = QWidget()
         employee_layout = QHBoxLayout(self.employee_widget)
         employee_layout.setContentsMargins(0, 0, 0, 0)
@@ -241,33 +240,40 @@ class TroubleBlockWidget(QWidget):
 
     def _on_mode_changed(self, state):
         """Переключение между режимами."""
-        self.block.is_excuse_mode = (state == Qt.CheckState.Checked.value)
+        self.block.is_employee_mode = (state == Qt.CheckState.Checked.value)
         self._apply_mode_visibility()
         self._on_field_changed()
 
     def _apply_mode_visibility(self):
-        """Показывает/скрывает виджеты в зависимости от режима."""
-        if self.block.is_excuse_mode:
-            self.excuse_widget.setVisible(True)
-            self.employee_widget.setVisible(False)
-        else:
+        """Показывает/скрывает виджеты в зависимости от режима.
+        
+        v3.1:
+        - is_employee_mode = False (галочка снята) → режим причины
+        - is_employee_mode = True  (галочка стоит) → режим назначения сотруднику
+        """
+        if self.block.is_employee_mode:
+            # Галочка стоит → Назначить сотруднику
             self.excuse_widget.setVisible(False)
             self.employee_widget.setVisible(True)
+        else:
+            # Галочка снята → Уважительная причина (по умолчанию)
+            self.excuse_widget.setVisible(True)
+            self.employee_widget.setVisible(False)
 
     def _on_field_changed(self, *args):
         """Обновляет данные блока."""
         self.block.quantity = self.qty_spin.value()
 
-        if self.block.is_excuse_mode:
-            # Режим 1: сохраняем причину и ссылку
-            self.block.reason = self.reason_combo.currentText()
-            self.block.reference = self.ref_edit.text().strip()
-            self.block.assigned_employee = ""
-        else:
-            # Режим 2: сохраняем сотрудника
+        if self.block.is_employee_mode:
+            # 🎯 Режим назначения сотруднику (галочка ВКЛ)
             self.block.assigned_employee = self.employee_combo.currentData() or ""
             self.block.reason = f"Назначено: {self.block.assigned_employee}" if self.block.assigned_employee else "Назначено сотруднику"
             self.block.reference = ""
+        else:
+            # 🎯 Режим причины (галочка ВЫКЛ — по умолчанию)
+            self.block.reason = self.reason_combo.currentText()
+            self.block.reference = self.ref_edit.text().strip()
+            self.block.assigned_employee = ""
 
         self._update_reference_visual()
         self._on_changed()
@@ -276,7 +282,45 @@ class TroubleBlockWidget(QWidget):
         """Визуальная индикация состояния."""
         p = SmartShellColors
 
-        if self.block.is_excuse_mode:
+        if self.block.is_employee_mode:
+            # 🎯 Режим назначения сотруднику (галочка ВКЛ)
+            if not self.block.assigned_employee:
+                self.employee_combo.setStyleSheet(f"""
+                    QComboBox {{
+                        background: {p.bg_item_primary};
+                        color: {p.text_primary};
+                        border: 2px solid #e74c3c;
+                        border-radius: 4px;
+                        padding: 4px 8px;
+                        font-weight: 500;
+                    }}
+                """)
+                self.employee_combo.setToolTip("⚠️ Выберите сотрудника")
+            else:
+                self.employee_combo.setStyleSheet(f"""
+                    QComboBox {{
+                        background: {p.bg_item_primary};
+                        color: {p.text_primary};
+                        border: 2px solid #10b981;
+                        border-radius: 4px;
+                        padding: 4px 8px;
+                        font-weight: 500;
+                    }}
+                """)
+                self.employee_combo.setToolTip(f"✓ Минус будет списан с {self.block.assigned_employee}")
+
+            # Сбрасываем стиль ссылки
+            self.ref_edit.setStyleSheet(f"""
+                QLineEdit {{
+                    background: {p.bg_item_primary};
+                    color: {p.text_primary};
+                    border: 1px solid {p.border_gray_20};
+                    border-radius: 4px;
+                    padding: 4px 8px;
+                }}
+            """)
+        else:
+            # 🎯 Режим причины (галочка ВЫКЛ — по умолчанию)
             reason = self.block.reason
             reference = self.block.reference.strip()
 
@@ -313,47 +357,15 @@ class TroubleBlockWidget(QWidget):
                     font-weight: 500;
                 }}
             """)
-        else:
-            # Режим 2: валидация сотрудника
-            if not self.block.assigned_employee:
-                self.employee_combo.setStyleSheet(f"""
-                    QComboBox {{
-                        background: {p.bg_item_primary};
-                        color: {p.text_primary};
-                        border: 2px solid #e74c3c;
-                        border-radius: 4px;
-                        padding: 4px 8px;
-                        font-weight: 500;
-                    }}
-                """)
-                self.employee_combo.setToolTip("⚠️ Выберите сотрудника")
-            else:
-                self.employee_combo.setStyleSheet(f"""
-                    QComboBox {{
-                        background: {p.bg_item_primary};
-                        color: {p.text_primary};
-                        border: 2px solid #10b981;
-                        border-radius: 4px;
-                        padding: 4px 8px;
-                        font-weight: 500;
-                    }}
-                """)
-                self.employee_combo.setToolTip(f"✓ Минус будет списан с {self.block.assigned_employee}")
-
-            self.ref_edit.setStyleSheet(f"""
-                QLineEdit {{
-                    background: {p.bg_item_primary};
-                    color: {p.text_primary};
-                    border: 1px solid {p.border_gray_20};
-                    border-radius: 4px;
-                    padding: 4px 8px;
-                }}
-            """)
 
     def is_valid(self) -> tuple:
         """Проверяет валидность блока."""
-        if self.block.is_excuse_mode:
-            # Режим 1: проверка ссылки для обязательных причин
+        if self.block.is_employee_mode:
+            # 🎯 Режим назначения: сотрудник должен быть выбран
+            if not self.block.assigned_employee:
+                return False, "Выберите сотрудника для назначения минуса"
+        else:
+            # 🎯 Режим причины: проверка ссылки для обязательных причин
             reason = self.block.reason
             reference = self.block.reference.strip()
 
@@ -362,10 +374,6 @@ class TroubleBlockWidget(QWidget):
 
             if reason in ALL_EXCUSABLE_REASONS and not reference:
                 return False, f"Для причины '{reason}' обязательна ссылка"
-        else:
-            # Режим 2: сотрудник должен быть выбран
-            if not self.block.assigned_employee:
-                return False, "Выберите сотрудника для назначения минуса"
 
         return True, ""
 
@@ -517,13 +525,13 @@ class TroubleDialog(QDialog):
     def __init__(self, client, all_items: list, compensation_groups: list,
                  total_cost: float, parent=None):
         super().__init__(parent)
-        self.client = client  # 🆕 Для загрузки списка сотрудников
+        self.client = client  # Для загрузки списка сотрудников
         self.all_items = all_items
         self.compensation_groups = compensation_groups
         self.total_cost = total_cost
         self._group_widgets: list = []
         self._result = {}
-        self._employees_cache: list = []  # 🆕 Кеш ФИО сотрудников
+        self._employees_cache: list = []  # Кеш ФИО сотрудников
 
         self.setWindowTitle("Причины расхождений")
         self.setMinimumSize(1100, 700)
@@ -554,13 +562,13 @@ class TroubleDialog(QDialog):
                 total_actual=total_actual,
             ))
 
-        # 🆕 Загружаем список сотрудников
+        # Загружаем список сотрудников
         self._load_employees_cache()
 
         self._build_ui()
 
     def _load_employees_cache(self):
-        """Загружает список сотрудников для режима 2."""
+        """Загружает список сотрудников для режима назначения."""
         try:
             if self.client and hasattr(self.client, 'search_employees'):
                 employees = self.client.search_employees("")
@@ -590,11 +598,12 @@ class TroubleDialog(QDialog):
         info.setStyleSheet(f"color: {p.text_secondary};")
         layout.addWidget(info)
 
+        # 🆕 v3.1: Обновлённая подсказка
         hint = QLabel(
             "Показаны группы с учётом пересортицы (плюсы и минусы внутри бренда компенсируются).\n"
-            "Разбейте чистую недостачу на блоки по причинам.\n"
-            "☑ <b>Уважительная причина</b> — причина + ссылка → идёт в 'Спорный' (к проверке).\n"
-            "☐ <b>Назначить сотруднику</b> — минус запишется в его личную карточку 'Минуса'.\n"
+            "Разбейте чистую недостачу на блоки.\n"
+            "☐ <b>Без галочки (по умолчанию)</b> — уважительная причина + ссылка → идёт в 'Спорный' (к проверке).\n"
+            "☑ <b>Назначить сотруднику</b> — минус запишется конкретному сотруднику в его карточку 'Минуса'.\n"
             "Базовая причина для недостач — 'Съел' (ссылка не требуется)."
         )
         hint.setWordWrap(True)
@@ -627,7 +636,6 @@ class TroubleDialog(QDialog):
 
         summary_layout.addStretch()
 
-        # 🆕 Назначено на сотрудников
         self.summary_employee = QLabel("👤 На сотрудниках: 0 ₽")
         self.summary_employee.setFont(QFont("Inter", 12, QFont.Weight.Bold))
         self.summary_employee.setStyleSheet("color: #8b5cf6; background: transparent;")
@@ -691,28 +699,28 @@ class TroubleDialog(QDialog):
         """Пересчитывает финансовые итоги по всем блокам."""
         total_minus = 0.0
         disputed = 0.0
-        employee_total = 0.0  # 🆕 Сумма назначенных на сотрудников
+        employee_total = 0.0  # Сумма назначенных на сотрудников
 
         for widget in self._group_widgets:
             for block in widget.group.blocks:
                 value = block.quantity * widget.group.unit_cost
-                is_excusable = (
-                    block.reason in ALL_EXCUSABLE_REASONS and
-                    bool(block.reference.strip())
-                )
 
                 # Все недостачи идут в total_minus
                 if widget.group.status == "less":
                     total_minus += value
 
-                    if block.is_excuse_mode:
-                        # Режим 1: уважительная причина
-                        if is_excusable:
-                            disputed += value
-                    else:
-                        # Режим 2: назначено сотруднику
+                    if block.is_employee_mode:
+                        # 🎯 Режим назначения сотруднику (галочка ВКЛ)
                         if block.assigned_employee:
                             employee_total += value
+                    else:
+                        # 🎯 Режим причины (галочка ВЫКЛ — по умолчанию)
+                        is_excusable = (
+                            block.reason in ALL_EXCUSABLE_REASONS and
+                            bool(block.reference.strip())
+                        )
+                        if is_excusable:
+                            disputed += value
 
         to_pay = total_minus - disputed - employee_total
 
@@ -727,7 +735,7 @@ class TroubleDialog(QDialog):
     def _update_confirm_button_state(self):
         """
         Обновляет состояние кнопки "Подтвердить и сохранить".
-        Блокирует если есть обязательные причины без ссылок.
+        Блокирует если есть обязательные причины без ссылок или сотрудник не выбран.
         """
         if not hasattr(self, 'confirm_btn') or self.confirm_btn is None:
             return
@@ -777,18 +785,19 @@ class TroubleDialog(QDialog):
                     background: #555555;
                 }
             """)
+            # 🆕 v3.1: обновлённый tooltip
             self.confirm_btn.setToolTip(
                 "⚠️ Заполните все обязательные поля:\n"
-                "• Режим 1: ссылки для 'Не знаю', 'Товар украден',\n"
-                "         'Не прошла корректно оплата', 'Просрочка'\n"
-                "• Режим 2: выберите сотрудника для назначения"
+                "• Режим причины (без галочки): ссылки для 'Не знаю',\n"
+                "  'Товар украден', 'Не прошла оплата', 'Просрочка'\n"
+                "• Режим назначения (с галочкой): выберите сотрудника"
             )
 
     def _on_confirm(self):
         """
         Обработчик нажатия кнопки "Подтвердить и сохранить".
 
-        ЛОГИКА РАСЧЁТА (v3.0 — двухрежимная):
+        ЛОГИКА РАСЧЁТА (v3.1 — инвертированная):
         - totalMinus: общая сумма всех недостач (DISPOSAL)
         - disputed: сумма на проверке (уважительная причина + ссылка)
         - employee_total: сумма назначенная сотрудникам
@@ -823,7 +832,7 @@ class TroubleDialog(QDialog):
         add_value = 0.0              # 🔵 Избытки
         trouble_operations = []
         all_ref = []
-        employee_liabilities = []    # 🆕 Список для режима 2
+        employee_liabilities = []    # Список для режима назначения
 
         for widget in self._group_widgets:
             g = widget.group
@@ -832,9 +841,36 @@ class TroubleDialog(QDialog):
             for block in g.blocks:
                 value = block.quantity * g.unit_cost
 
-                if block.is_excuse_mode:
+                if block.is_employee_mode:
                     # ====================================================
-                    # 🎯 РЕЖИМ 1: Уважительная причина + ссылка
+                    # 🎯 РЕЖИМ НАЗНАЧЕНИЯ СОТРУДНИКУ (галочка ВКЛ)
+                    # ====================================================
+                    if block.assigned_employee:
+                        if op_type == "DISPOSAL":
+                            total_minus_value += value
+                            employee_liabilities.append({
+                                "group_name": g.group_name,
+                                "employee": block.assigned_employee,
+                                "quantity": block.quantity,
+                                "cost": g.unit_cost,
+                                "value": value,
+                            })
+
+                        trouble_operations.append({
+                            "product_id": 0,
+                            "product_title": g.group_name,
+                            "quantity": block.quantity,
+                            "cost": g.unit_cost,
+                            "operation_type": op_type,
+                            "reason": f"Назначено: {block.assigned_employee}",
+                            "reference": "",
+                            "is_excusable": False,
+                            "mode": "employee",
+                            "assigned_employee": block.assigned_employee,
+                        })
+                else:
+                    # ====================================================
+                    # 🎯 РЕЖИМ ПРИЧИНЫ (галочка ВЫКЛ — по умолчанию)
                     # ====================================================
                     is_excusable = (
                         block.reason in ALL_EXCUSABLE_REASONS and
@@ -880,33 +916,6 @@ class TroubleDialog(QDialog):
                         "mode": "excuse",
                         "assigned_employee": "",
                     })
-                else:
-                    # ====================================================
-                    # 🎯 РЕЖИМ 2: Назначить сотруднику
-                    # ====================================================
-                    if block.assigned_employee:
-                        if op_type == "DISPOSAL":
-                            total_minus_value += value
-                            employee_liabilities.append({
-                                "group_name": g.group_name,
-                                "employee": block.assigned_employee,
-                                "quantity": block.quantity,
-                                "cost": g.unit_cost,
-                                "value": value,
-                            })
-
-                        trouble_operations.append({
-                            "product_id": 0,
-                            "product_title": g.group_name,
-                            "quantity": block.quantity,
-                            "cost": g.unit_cost,
-                            "operation_type": op_type,
-                            "reason": f"Назначено: {block.assigned_employee}",
-                            "reference": "",
-                            "is_excusable": False,
-                            "mode": "employee",
-                            "assigned_employee": block.assigned_employee,
-                        })
 
         total_minus_value = round(total_minus_value, 2)
         disputed_value = round(disputed_value, 2)
@@ -975,7 +984,7 @@ class TroubleDialog(QDialog):
             "allitemTrouble": self.all_items,
             "allitemDis": allitem_dis,
 
-            # 🆕 Назначения на сотрудников (для отправки в Google Sheets)
+            # Назначения на сотрудников (для отправки в Google Sheets)
             "employee_liabilities": employee_liabilities,
         }
         self.accept()
