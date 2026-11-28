@@ -1305,7 +1305,9 @@ class InventoryWindow(QMainWindow):
                             "cost": getattr(p, 'cost', 0) or 0,
                         })
                 print(f"\n[Inventory] Причины расхождений: {len(financial_summary['compensation_groups'])} позиций")
+                # Стало:
                 trouble_dialog = TroubleDialog(
+                    client=self.client,  # 🆕
                     all_items=all_items_for_trouble,
                     compensation_groups=financial_summary["compensation_groups"],
                     total_cost=financial_summary.get("total_liability_value", 0.0),
@@ -1626,6 +1628,66 @@ class InventoryWindow(QMainWindow):
                         print(f"[SmartShell] ✅ Все операции применены успешно "
                             f"({ss_success_count}/{len(plan.get('operations', []))})")
 
+                    # ============================================================
+                    #  🆕 ШАГ 7.5: НАЗНАЧЕНИЕ МИНУСОВ КОНКРЕТНЫМ СОТРУДНИКАМ
+                    # ============================================================
+                    # Если TroubleDialog вернул employee_liabilities (сотрудники которым назначены минусы),
+                    # обновляем их поле "Минуса" в Google Sheets через серверный эндпоинт
+                    if (trouble_result 
+                        and trouble_result.get("employee_liabilities") 
+                        and len(trouble_result["employee_liabilities"]) > 0):
+                        
+                        liabilities = trouble_result["employee_liabilities"]
+                        print(f"\n[Inventory] 👤 Назначение минусов {len(liabilities)} сотрудникам...")
+                        
+                        self.close_btn.setText("👤 Назначение минусов сотрудникам...")
+                        QApplication.processEvents()
+                        
+                        try:
+                            assign_result = self.client.assign_minus_to_employees(
+                                liabilities=liabilities,
+                                point_name=current_session.point_name,
+                                administrator=current_session.giver,
+                            )
+                            
+                            if assign_result.get("success"):
+                                print(f"[Inventory] ✓ Обновлены минусы {assign_result.get('updated', 0)} сотрудников")
+                                for liab in liabilities[:5]:
+                                    print(f"    • {liab['employee']}: {liab['value']:.2f}₽ ({liab['group_name']})")
+                            else:
+                                errors = assign_result.get("errors", [])
+                                print(f"[Inventory] ⚠ Ошибки назначения минусов:")
+                                for err in errors[:5]:
+                                    print(f"    • {err}")
+                                
+                                # Показываем предупреждение пользователю, но не прерываем
+                                errors_text = "\n".join(f"• {e}" for e in errors[:5])
+                                if len(errors) > 5:
+                                    errors_text += f"\n... и ещё {len(errors) - 5} ошибок"
+                                
+                                QMessageBox.warning(
+                                    self,
+                                    "Предупреждение: Назначение минусов",
+                                    f"⚠️ Не удалось назначить минусы некоторым сотрудникам:\n\n"
+                                    f"{errors_text}\n\n"
+                                    f"📊 Данные смены сохранены в БД.\n"
+                                    f"✅ SmartShell обновлён.\n"
+                                    f"⚠️ Проверьте Google Sheets вручную."
+                                )
+                        
+                        except Exception as e:
+                            print(f"[Inventory] ✗ Ошибка назначения минусов: {e}")
+                            import traceback
+                            traceback.print_exc()
+                            
+                            QMessageBox.warning(
+                                self,
+                                "Предупреждение: Назначение минусов",
+                                f"⚠️ Ошибка при назначении минусов сотрудникам:\n{e}\n\n"
+                                f"📊 Данные смены сохранены в БД.\n"
+                                f"Проверьте Google Sheets вручную."
+                            )
+
                     # ШАГ 8: АВТОМАТИЧЕСКАЯ ПОСТ-ВЕРИФИКАЦИЯ
                     # Пропускаем при блокировке — верификация невозможна
                     if ss_success and not point_locked:
@@ -1648,6 +1710,10 @@ class InventoryWindow(QMainWindow):
                             )
             
             except Exception as e:
+                # 🆕 Сбрасываем флаги при любой критической ошибке
+                db_success = False
+                ss_success = False
+                
                 print(f"[Inventory] ✗ Критическая ошибка: {e}")
                 import traceback
                 traceback.print_exc()

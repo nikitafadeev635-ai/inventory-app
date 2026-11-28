@@ -4,7 +4,7 @@ API клиент для общения с QFact сервером (VPS).
 Отключает использование системного прокси для всех запросов
 (чтобы избежать ProxyError на порту 8443).
 
-v2.0 — X-Client-Hash и X-Client-HWID в заголовках КАЖДОГО запроса
+v2.1 — Добавлен метод assign_minus_to_employees для назначения минусов сотрудникам через Google Sheets
 """
 import requests
 import urllib3
@@ -305,6 +305,79 @@ class ApiClient:
                     "error": f"HTTP {r.status_code}: {r.text[:200]}"}
         except Exception as e:
             return {"success": False, "id": None, "error": str(e)}
+
+    # ============================================================
+    #  🆕 НАЗНАЧЕНИЕ МИНУСОВ СОТРУДНИКАМ (v2.1)
+    # ============================================================
+    def assign_minus_to_employees(self, liabilities: list, point_name: str,
+                                  administrator: str) -> dict:
+        """
+        Обновляет поле 'Минуса' в Google Sheets для конкретных сотрудников.
+        
+        Используется в TroubleDialog когда выбран режим "Назначить сотруднику".
+        Сервер группирует liabilities по employee и увеличивает значение
+        в колонке 'Минуса' для каждого сотрудника.
+        
+        Args:
+            liabilities: список назначений вида:
+                [
+                    {
+                        "employee": "Иванов Иван",
+                        "group_name": "HQD",
+                        "quantity": 5,
+                        "cost": 215.0,
+                        "value": 1075.0
+                    },
+                    ...
+                ]
+            point_name: Название точки откуда идёт назначение
+            administrator: ФИО администратора который сделал назначение
+            
+        Returns:
+            {
+                "success": bool,
+                "updated": int (сколько сотрудников обновлено),
+                "errors": list (ошибки если были)
+            }
+        """
+        if not liabilities:
+            return {"success": True, "updated": 0, "errors": []}
+
+        try:
+            r = self.session.post(
+                f"{self.server_url}/api/google-sheets/assign-minus",
+                json={
+                    "liabilities": liabilities,
+                    "point_name": point_name,
+                    "administrator": administrator,
+                },
+                timeout=30,
+            )
+            if r.status_code == 200:
+                data = r.json()
+                updated = data.get("updated", 0)
+                errors = data.get("errors", [])
+                print(
+                    f"[API] ✓ Назначены минусы {len(liabilities)} записей "
+                    f"→ обновлено {updated} сотрудников"
+                )
+                if errors:
+                    print(f"[API] ⚠ Ошибки назначения: {errors}")
+                return {
+                    "success": data.get("success", True),
+                    "updated": updated,
+                    "errors": errors,
+                }
+            else:
+                error_msg = f"HTTP {r.status_code}: {r.text[:200]}"
+                print(f"[API] ✗ assign_minus_to_employees: {error_msg}")
+                return {"success": False, "updated": 0, "errors": [error_msg]}
+        except Exception as e:
+            error_msg = str(e)
+            print(f"[API] ✗ Ошибка assign_minus_to_employees: {error_msg}")
+            import traceback
+            traceback.print_exc()
+            return {"success": False, "updated": 0, "errors": [error_msg]}
 
     # ============================================================
     #  КЛИЕНТЫ

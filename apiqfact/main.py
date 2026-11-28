@@ -454,15 +454,42 @@ def get_db_connection():
 
 
 def verify_employee(faname: str, password: str) -> bool:
+    """Проверяет credentials сотрудника. Возвращает True если пароль верный и сотрудник активен."""
     conn = None
     try:
         conn = get_db_connection()
         with conn.cursor() as cur:
-            cur.execute("SELECT password FROM employees WHERE faname = %s", (faname,))
-            row = cur.fetchone()
-            if not row:
-                return False
-            stored_password = row["password"]
+            # Пытаемся получить password и is_active
+            try:
+                cur.execute(
+                    "SELECT password, is_active FROM employees WHERE faname = %s",
+                    (faname,)
+                )
+            except pymysql.err.OperationalError as e:
+                # Если колонка is_active не существует — fallback на старую схему
+                if "Unknown column" in str(e) and "is_active" in str(e):
+                    logger.warning("[Auth] ⚠ Колонка is_active отсутствует, использую старую схему")
+                    cur.execute("SELECT password FROM employees WHERE faname = %s", (faname,))
+                    row = cur.fetchone()
+                    if not row:
+                        return False
+                    stored_password = row["password"]
+                else:
+                    raise
+            else:
+                row = cur.fetchone()
+                if not row:
+                    return False
+                
+                # 🆕 Проверка: сотрудник должен быть активен
+                is_active = row.get("is_active", 1)
+                if not is_active:
+                    logger.warning(f"[Auth] ⛔ Попытка входа отключённого сотрудника: {faname}")
+                    return False
+                
+                stored_password = row["password"]
+            
+            # Проверяем пароль
             if stored_password.startswith(('$2b$', '$2a$', '$2y$')):
                 try:
                     return bcrypt.checkpw(password.encode('utf-8'), stored_password.encode('utf-8'))
@@ -471,6 +498,7 @@ def verify_employee(faname: str, password: str) -> bool:
                     return False
             else:
                 return stored_password == password
+                
     except Exception as e:
         logger.error(f"DB error: {e}")
         return False
@@ -1415,6 +1443,8 @@ class TroubleOperationItem(BaseModel):
     reason: str = Field(..., max_length=500)
     reference: str = Field(default="", max_length=2000)
     is_excusable: bool = False
+    mode: str = Field(default="excuse", max_length=20)                   # 🆕
+    assigned_employee: str = Field(default="", max_length=255)           # 🆕
 
 
 class SaveTroubleOperationsRequest(BaseModel):
@@ -1471,6 +1501,23 @@ class UpdateGoogleSheetsRequest(BaseModel):
     total_minus: float = Field(default=0.0, ge=0)
     disputed: float = Field(default=0.0, ge=0)
 
+# ============================================================
+#  🆕 МОДЕЛЬ: Назначение минуса конкретным сотрудникам
+# ============================================================
+class EmployeeLiability(BaseModel):
+    """Одно назначение минуса сотруднику"""
+    employee: str = Field(..., max_length=255)
+    group_name: str = Field(..., max_length=500)
+    quantity: int = Field(..., ge=1)
+    cost: float = Field(..., ge=0)
+    value: float = Field(..., ge=0)
+
+
+class AssignMinusRequest(BaseModel):
+    """Запрос на назначение минусов сотрудникам через Google Sheets"""
+    liabilities: list[EmployeeLiability]
+    point_name: str = Field(..., max_length=255)
+    administrator: str = Field(..., max_length=255)
 
 # Разрешённые причины
 ALLOWED_REASONS_LESS = {
@@ -2146,12 +2193,14 @@ async def save_trouble_operations(
                 cur.execute(
                     """INSERT INTO inventory_operation_trouble
                     (operation_date, point_name, administrator, product_id, product_title,
-                     quantity, cost, operation_type, reason, reference, is_excusable, session_label)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                    quantity, cost, operation_type, reason, reference, is_excusable, session_label,
+                    mode, assigned_employee)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                     (operation_date, req.point_name, req.administrator,
-                     op.product_id, op.product_title, op.quantity, op.cost,
-                     op.operation_type, op.reason, op.reference or None,
-                     1 if op.is_excusable else 0, req.session_label),
+                    op.product_id, op.product_title, op.quantity, op.cost,
+                    op.operation_type, op.reason, op.reference or None,
+                    1 if op.is_excusable else 0, req.session_label,
+                    op.mode, op.assigned_employee or None),
                 )
                 inserted += 1
             conn.commit()
@@ -2608,10 +2657,127 @@ async def update_google_sheets_shift(
         return {"success": False, "error": str(e), "message": str(e)}
 
 # ============================================================
+#  🆕 ЭНДПОИНТ: Назначение минуса конкретным сотрудникам
+# ============================================================
+@app.post("/api/google-sheets/assign-minus")
+async def assign_minus_to_employees(
+    req: AssignMinusRequest,
+    request: Request,
+    user: dict = Depends(get_current_user)
+):
+    """
+    Обновляет поле 'Минуса' в Google Sheets для конкретных сотрудников.
+    
+    Логика:
+    - Группирует liabilities по employee
+    - Для каждого employee ищет строку в таблице по ФИО
+    - Увеличивает значение в колонке 'Минуса' на сумму value
+    - Monotonic increase защита (нельзя уменьшать)
+    """
+    if not req.liabilities:
+        return {"success": True, "updated": 0, "errors": []}
+
+    client_ip = request.client.host if request.client else "unknown"
+
+    # === 1. Получаем Google Sheets ===
+    try:
+        ws = await asyncio.get_event_loop().run_in_executor(
+            None, _get_sheets_worksheet
+        )
+    except Exception as e:
+        logger.error(f"[AssignMinus] ✗ Ошибка Google Sheets: {e}")
+        return {"success": False, "updated": 0, "errors": [str(e)]}
+
+    # === 2. Группируем по employee ===
+    grouped = {}
+    for liab in req.liabilities:
+        emp = liab.employee.strip()
+        if emp not in grouped:
+            grouped[emp] = {"total_value": 0.0, "details": []}
+        grouped[emp]["total_value"] += liab.value
+        grouped[emp]["details"].append({
+            "group_name": liab.group_name,
+            "quantity": liab.quantity,
+            "value": liab.value,
+        })
+
+    logger.info(
+        f"[AssignMinus] 📊 Группировка: {len(req.liabilities)} записей → "
+        f"{len(grouped)} уникальных сотрудников"
+    )
+
+    # === 3. Обновляем строки в Google Sheets ===
+    def _update_all():
+        minus_col = SHEETS_COLUMN_MAP["Минуса"]
+        updated = 0
+        errors = []
+
+        for emp_name, data in grouped.items():
+            try:
+                row_num = _find_admin_row(ws, emp_name)
+                if row_num is None:
+                    errors.append(f"Сотрудник '{emp_name}' не найден в таблице")
+                    continue
+
+                current_minus = _safe_float(ws.cell(row_num, minus_col).value)
+                new_minus = current_minus + data["total_value"]
+
+                # Monotonic increase защита
+                if new_minus < current_minus:
+                    errors.append(f"{emp_name}: запрещённое уменьшение")
+                    continue
+
+                ws.update_cell(row_num, minus_col, new_minus)
+                updated += 1
+
+                logger.info(
+                    f"[AssignMinus] ✓ {emp_name}: "
+                    f"{current_minus:.2f} → {new_minus:.2f} "
+                    f"(+{data['total_value']:.2f}, "
+                    f"источник: {req.point_name} от {req.administrator})"
+                )
+            except Exception as e:
+                errors.append(f"{emp_name}: {str(e)}")
+                logger.error(f"[AssignMinus] ✗ {emp_name}: {e}")
+
+        return {"updated": updated, "errors": errors}
+
+    try:
+        result = await asyncio.get_event_loop().run_in_executor(None, _update_all)
+
+        # === 4. Логируем в audit ===
+        log_audit({
+            "faname": user["faname"],
+            "point_name": req.point_name,
+            "warehouse_id": user["warehouse_id"],
+            "operation_type": "ASSIGN_MINUS_TO_EMPLOYEES",
+            "product_count": len(req.liabilities),
+            "ip": client_ip,
+            "user_agent": request.headers.get("user-agent", ""),
+            "details": {
+                "source_admin": req.administrator,
+                "liabilities": [
+                    {"employee": l.employee, "value": l.value, "group": l.group_name}
+                    for l in req.liabilities
+                ],
+            },
+        })
+
+        return {
+            "success": len(result["errors"]) == 0,
+            "updated": result["updated"],
+            "errors": result["errors"],
+        }
+    except Exception as e:
+        logger.error(f"[AssignMinus] ✗ {e}")
+        return {"success": False, "updated": 0, "errors": [str(e)]}
+
+# ============================================================
 # 🔐 СИСТЕМА ВАЛИДАЦИИ ЗАПУСКА ПРИЛОЖЕНИЯ
 # ============================================================
 MASTER_API_KEY = os.getenv("MASTER_API_KEY", "")
 BINDING_SECRET = os.getenv("BINDING_SECRET", "")
+
 
 
 def _create_signature(point_name: str, hwid: str) -> str:
