@@ -37,6 +37,7 @@ class TroubleBlock:
         # True  (галочка ВКЛ) = режим назначения сотруднику (минус запишется на него)
         self.is_employee_mode = False
         self.assigned_employee = ""  # ФИО сотрудника (для режима назначения)
+        self.assigned_employee_tag = ""   # 🆕 Telegram-тег сотрудника (без @)
 
 
 class TroubleGroup:
@@ -204,8 +205,19 @@ class TroubleBlockWidget(QWidget):
 
         self.employee_combo = QComboBox()
         self.employee_combo.addItem("— выберите сотрудника —", "")
-        for emp_name in self._employees_cache:
-            self.employee_combo.addItem(emp_name, emp_name)
+        # 🆕 _employees_cache теперь список словарей {faname, tag}
+        for emp in self._employees_cache:
+            if isinstance(emp, dict):
+                faname = emp.get("faname", "")
+                tag = emp.get("tag", "") or ""
+            else:
+                # Обратная совместимость
+                faname = emp
+                tag = ""
+            # В комбобоксе показываем "ФИО (@тег)" если тег есть
+            display_name = f"{faname} (@{tag})" if tag else faname
+            # В data храним faname (как было) — для совместимости логики
+            self.employee_combo.addItem(display_name, faname)
 
         # Установить текущее значение если задано
         if self.block.assigned_employee:
@@ -263,10 +275,15 @@ class TroubleBlockWidget(QWidget):
     def _on_field_changed(self, *args):
         """Обновляет данные блока."""
         self.block.quantity = self.qty_spin.value()
-
         if self.block.is_employee_mode:
             # 🎯 Режим назначения сотруднику (галочка ВКЛ)
             self.block.assigned_employee = self.employee_combo.currentData() or ""
+            # 🆕 Ищем тег сотрудника в кеше
+            self.block.assigned_employee_tag = ""
+            for emp in self._employees_cache:
+                if isinstance(emp, dict) and emp.get("faname") == self.block.assigned_employee:
+                    self.block.assigned_employee_tag = emp.get("tag", "") or ""
+                    break
             self.block.reason = f"Назначено: {self.block.assigned_employee}" if self.block.assigned_employee else "Назначено сотруднику"
             self.block.reference = ""
         else:
@@ -851,6 +868,7 @@ class TroubleDialog(QDialog):
                             employee_liabilities.append({
                                 "group_name": g.group_name,
                                 "employee": block.assigned_employee,
+                                "employee_tag": block.assigned_employee_tag,  # 🆕
                                 "quantity": block.quantity,
                                 "cost": g.unit_cost,
                                 "value": value,
@@ -867,6 +885,7 @@ class TroubleDialog(QDialog):
                             "is_excusable": False,
                             "mode": "employee",
                             "assigned_employee": block.assigned_employee,
+                            "assigned_employee_tag": block.assigned_employee_tag,  # 🆕
                         })
                 else:
                     # ====================================================
@@ -915,6 +934,7 @@ class TroubleDialog(QDialog):
                         "is_excusable": is_excusable,
                         "mode": "excuse",
                         "assigned_employee": "",
+                        "assigned_employee_tag": "",  # 🆕
                     })
 
         total_minus_value = round(total_minus_value, 2)

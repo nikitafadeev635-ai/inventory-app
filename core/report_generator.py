@@ -830,23 +830,27 @@ def generate_normalization_report(discrepancies: list, result: dict,
             ]))
             elements.append(rt)
 
-        # === 🆕 Таблица назначений сотрудникам ===
+        # === 🆕 Таблица назначений сотрудникам (с Telegram-тегами) ===
         if employee_liabilities:
             elements.append(Spacer(1, 12))
             elements.append(Paragraph(
                 f"👤 Назначенное сотрудникам ({len(employee_liabilities)} позиций):",
                 ParagraphStyle('EmployeeHeader', parent=header_style,
-                              textColor=colors.HexColor('#8B5CF6'))
+                            textColor=colors.HexColor('#8B5CF6'))
             ))
 
             emp_table = [["Товар", "Кол-во", "Сумма", "Сотрудник"]]
 
             for liab in employee_liabilities:
+                emp = liab.get('employee') or '—'
+                tag = liab.get('employee_tag', '') or ''
+                # 🆕 Формат: "Имя @тег" если тег есть
+                emp_display = f"{emp} @{tag}" if tag else emp
                 emp_table.append([
                     (liab.get('group_name') or liab.get('product_title') or '—')[:30],
                     f"{liab.get('quantity', 0)} шт",
                     f"{liab.get('value', 0):.2f} ₽",
-                    (liab.get('employee') or '—')[:25],
+                    emp_display[:30],
                 ])
 
             emp_table.append([

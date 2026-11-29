@@ -1051,13 +1051,14 @@ class InventoryWindow(QMainWindow):
                 mode = op.get("mode", "excuse")
                 
                 if mode == "employee" and op.get("assigned_employee"):
-                    # 🎯 Назначение сотруднику
                     employee_assignments.append({
                         "product_title": op.get("product_title") or "Товар",
+                        "group_name": op.get("group_name") or op.get("product_title") or "Товар",
                         "product_id": op.get("product_id"),
                         "quantity": op.get("quantity", 0),
                         "value": (op.get("cost", 0) or 0) * op.get("quantity", 0),
-                        "employee": op.get("assigned_employee"),
+                        "employee": op.get("assigned_employee", ""),
+                        "employee_tag": op.get("assigned_employee_tag", ""),  # 🆕
                     })
                 else:
                     # 🎯 Уважительная причина со ссылкой
@@ -1155,6 +1156,7 @@ class InventoryWindow(QMainWindow):
             lines.append("—")
 
         # 🆕 Назначенное сотрудникам
+# 🆕 Назначенное сотрудникам (с Telegram-тегами)
         if employee_assignments:
             lines.append("")
             lines.append("Назначенное сотрудникам:")
@@ -1162,7 +1164,10 @@ class InventoryWindow(QMainWindow):
                 title = ea.get("product_title") or "Товар"
                 qty = ea.get("quantity", 0)
                 emp = ea.get("employee") or "—"
-                lines.append(f"• {title} ({qty} шт): {emp}")
+                tag = ea.get("employee_tag", "") or ""
+                # 🆕 Формат: "Имя @тег" если тег есть
+                emp_display = f"{emp} @{tag}" if tag else emp
+                lines.append(f"• {title} ({qty} шт): {emp_display}")
         
         message = "\n".join(lines)
         
@@ -1191,6 +1196,10 @@ class InventoryWindow(QMainWindow):
                 traceback.print_exc()
         
         # === 7. Отправляем в Telegram ===
+        employee_liabilities = []
+        if trouble_result:
+            employee_liabilities = trouble_result.get("employee_liabilities", []) or []
+        
         try:
             telegram = TelegramService()
             telegram.send_ref_state_report(
@@ -1206,6 +1215,7 @@ class InventoryWindow(QMainWindow):
                 check_value=check_value,
                 pay_value=pay_value,
                 all_ref=all_ref,
+                employee_liabilities=employee_liabilities,  # 🆕
             )
         except Exception as e:
             print(f"[Telegram] ✗ Ошибка: {e}")

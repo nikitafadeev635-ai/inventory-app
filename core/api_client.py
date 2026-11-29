@@ -150,7 +150,12 @@ class ApiClient:
     #  СОТРУДНИКИ
     # ============================================================
     def search_employees(self, query: str = "") -> list:
-        """Публичный поиск сотрудников через сервер."""
+        """
+        Публичный поиск сотрудников через сервер.
+        
+        Returns:
+            list[dict]: список словарей [{faname: str, tag: str}, ...]
+        """
         try:
             old_auth = self.session.headers.pop("Authorization", None)
             try:
@@ -163,7 +168,11 @@ class ApiClient:
                 if old_auth:
                     self.session.headers["Authorization"] = old_auth
             if r.status_code == 200:
-                return r.json().get("employees", [])
+                employees = r.json().get("employees", [])
+                # 🆕 Обратная совместимость: если сервер вернул список строк
+                if employees and isinstance(employees[0], str):
+                    return [{"faname": e, "tag": ""} for e in employees]
+                return employees
             return []
         except Exception as e:
             print(f"[API] Ошибка search_employees: {e}")

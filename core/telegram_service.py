@@ -58,6 +58,7 @@ class TelegramService:
         check_value: float = 0.0,
         pay_value: float = 0.0,
         all_ref: list = None,
+        employee_liabilities: list = None,  # 🆕 Назначения сотрудникам
     ) -> dict:
         """Отправляет отчёт с финансовой разбивкой."""
         # Формируем текст СТРОГО ПО ШАБЛОНУ
@@ -84,7 +85,21 @@ class TelegramService:
                 lines.append(f"• {title} ({qty} шт): {link}")
         else:
             lines.append("—")
-        
+        # 🆕 Назначенное сотрудникам
+
+        # 🆕 Назначенное сотрудникам (с Telegram-тегами)
+        if employee_liabilities:
+            lines.append("")
+            lines.append("Назначенное сотрудникам:")
+            for liab in employee_liabilities:
+                title = liab.get("group_name") or liab.get("product_title") or "Товар"
+                qty = liab.get("quantity", 0)
+                emp = liab.get("employee") or "—"
+                tag = liab.get("employee_tag", "") or ""
+                # 🆕 Формат: "Имя @тег" если тег есть, иначе просто "Имя"
+                emp_display = f"{emp} @{tag}" if tag else emp
+                lines.append(f"• {title} ({qty} шт): {emp_display}")
+
         message = "\n".join(lines)
         
         print(f"[Telegram] 📝 Финальный текст:\n{'─'*40}")

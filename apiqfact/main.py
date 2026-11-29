@@ -2056,14 +2056,28 @@ async def search_employees(req: EmployeeSearchRequest):
         conn = get_db_connection()
         with conn.cursor() as cur:
             query = req.query.strip()
+            # 🆕 Возвращаем faname + tag, только активных сотрудников
             if not query:
-                cur.execute("SELECT faname FROM employees ORDER BY faname LIMIT 100")
+                cur.execute(
+                    "SELECT faname, tag FROM employees "
+                    "WHERE is_active = 1 ORDER BY faname LIMIT 100"
+                )
             else:
                 cur.execute(
-                    "SELECT faname FROM employees WHERE faname LIKE %s ORDER BY faname LIMIT 50",
+                    "SELECT faname, tag FROM employees "
+                    "WHERE is_active = 1 AND faname LIKE %s "
+                    "ORDER BY faname LIMIT 50",
                     (f"%{query}%",),
                 )
-            return {"employees": [row["faname"] for row in cur.fetchall()]}
+            return {
+                "employees": [
+                    {
+                        "faname": row["faname"],
+                        "tag": row.get("tag") or "",
+                    }
+                    for row in cur.fetchall()
+                ]
+            }
     except Exception as e:
         logger.error(f"Employee search error: {e}")
         return {"employees": []}
